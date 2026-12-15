@@ -41,6 +41,7 @@ const productVariantSchema = z.object({
   name: z.string().min(1),
   price: z.number().int().positive("Giá biến thể phải lớn hơn 0."),
   stockCount: z.number().int().nonnegative().default(0),
+  incomingStockCount: z.number().int().nonnegative().default(0),
   image: z.string().default(""),
 });
 

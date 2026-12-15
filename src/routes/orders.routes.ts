@@ -9,6 +9,7 @@ import { requireDb } from "../middleware/require-db";
 import { FinanceTransaction } from "../models/finance-transaction.model";
 import { FactoryOrderQuantity } from "../models/factory-order-quantity.model";
 import { Order, type OrderItemDoc, type OrderStatus, type OrderType } from "../models/order.model";
+import { Product } from "../models/product.model";
 import { Province } from "../models/province.model";
 import { Ward } from "../models/ward.model";
 import { ApiError } from "../utils/api-error";
@@ -201,9 +202,6 @@ ordersRouter.post(
     const body = createManualOrderSchema.parse(req.body);
     const subtotal = body.items.reduce((sum, item) => sum + item.price * item.quantity, 0);
     const total = body.total ?? subtotal;
-    if (body.depositAmount > total) {
-      throw ApiError.badRequest("Số tiền đặt cọc không được lớn hơn tổng tiền.");
-    }
 
     const publicCode = await createUniquePublicCode();
     const status: OrderStatus = body.orderType === "pre_order" ? "deposit_received" : "packing";
@@ -234,7 +232,7 @@ ordersRouter.post(
       discount: 0,
       total,
       depositAmount: body.depositAmount,
-      remainingAmount: total - body.depositAmount,
+      remainingAmount: Math.max(0, total - body.depositAmount),
       status,
       statusMode: "auto",
       trackingCode: "",
@@ -449,20 +447,36 @@ ordersRouter.get(
       },
       { $sort: { name: 1, variantName: 1 } },
     ]);
-    const savedQuantities = items.length > 0
-      ? await FactoryOrderQuantity.find({
-          $or: items.map((item) => ({ productKey: item.productId || item.slug, variantName: item.variantName })),
-        }).lean()
+    const productIds = items
+      .map((item) => item.productId)
+      .filter((id): id is string => typeof id === "string" && Types.ObjectId.isValid(id));
+    const productSlugs = items.map((item) => item.slug).filter(Boolean);
+    const products = items.length > 0
+      ? await Product.find({
+          $or: [
+            ...(productIds.length > 0 ? [{ _id: { $in: productIds.map((id) => new Types.ObjectId(id)) } }] : []),
+            ...(productSlugs.length > 0 ? [{ slug: { $in: productSlugs } }] : []),
+          ],
+        }).select("_id slug variants").lean()
       : [];
-    const quantityMap = new Map(savedQuantities.map((item) => [`${item.productKey}\u0000${item.variantName}`, item.orderedQuantity]));
+    const productMap = new Map<string, (typeof products)[number]>();
+    for (const product of products) {
+      productMap.set(String(product._id), product);
+      productMap.set(product.slug, product);
+    }
     const enrichedItems = items.map((item) => {
-      const factoryOrderedQuantity = quantityMap.get(`${item.productId || item.slug}\u0000${item.variantName}`) ?? 0;
-      return { ...item, factoryOrderedQuantity, surplusQuantity: factoryOrderedQuantity - item.quantity };
+      const product = (item.productId ? productMap.get(item.productId) : undefined) ?? productMap.get(item.slug);
+      const normalizedVariantName = item.variantName.trim().toLocaleLowerCase("vi");
+      const variant = product?.variants.find(
+        (value) => value.name.trim().toLocaleLowerCase("vi") === normalizedVariantName,
+      );
+      const stockQuantity = (variant?.stockCount ?? 0) + (variant?.incomingStockCount ?? 0);
+      return { ...item, stockQuantity, surplusQuantity: stockQuantity - item.quantity };
     });
     res.json({
       items: enrichedItems,
       totalQuantity: enrichedItems.reduce((sum, item) => sum + item.quantity, 0),
-      totalFactoryOrderedQuantity: enrichedItems.reduce((sum, item) => sum + item.factoryOrderedQuantity, 0),
+      totalStockQuantity: enrichedItems.reduce((sum, item) => sum + item.stockQuantity, 0),
     });
   }),
 );
@@ -586,10 +600,6 @@ ordersRouter.post(
     const order = await Order.findById(req.params.id);
     if (!order) throw ApiError.notFound("Không tìm thấy đơn hàng.");
     if (order.orderType !== "pre_order") throw ApiError.badRequest("Chỉ có thể tách sản phẩm từ đơn order.");
-    if (body.newDepositAmount > body.newTotal || body.originalDepositAmount > body.originalTotal) {
-      throw ApiError.badRequest("Tiền đặt cọc không được lớn hơn tổng tiền của từng đơn.");
-    }
-
     const selectionMap = new Map<number, number>();
     for (const selection of body.selections) {
       if (selectionMap.has(selection.itemIndex)) throw ApiError.badRequest("Sản phẩm tách bị trùng lặp.");
@@ -644,7 +654,7 @@ ordersRouter.post(
       discount: 0,
       total: body.newTotal,
       depositAmount: body.newDepositAmount,
-      remainingAmount: body.newTotal - body.newDepositAmount,
+      remainingAmount: Math.max(0, body.newTotal - body.newDepositAmount),
       status: "packing",
       statusMode: "auto",
       trackingCode: "",
@@ -659,7 +669,7 @@ ordersRouter.post(
     order.subtotal = originalSubtotal;
     order.total = body.originalTotal;
     order.depositAmount = body.originalDepositAmount;
-    order.remainingAmount = body.originalTotal - body.originalDepositAmount;
+    order.remainingAmount = Math.max(0, body.originalTotal - body.originalDepositAmount);
     order.paymentStatus = originalPaymentStatus;
     order.splitOrderCodes = [...(order.splitOrderCodes ?? []), publicCode];
     if ((order.statusMode ?? "auto") === "auto") order.status = earliestItemStatus(order);
@@ -764,7 +774,6 @@ ordersRouter.patch(
 
     const total = body.total ?? order.total;
     const depositAmount = body.depositAmount ?? order.depositAmount ?? 0;
-    if (depositAmount > total) throw ApiError.badRequest("Số tiền đặt cọc không được lớn hơn tổng tiền.");
 
     if (body.facebookName !== undefined) {
       order.facebookName = body.facebookName;
@@ -788,7 +797,7 @@ ordersRouter.patch(
     }
     order.total = total;
     order.depositAmount = depositAmount;
-    order.remainingAmount = total - depositAmount;
+    order.remainingAmount = Math.max(0, total - depositAmount);
     order.paymentStatus = paymentStatusForAmounts(depositAmount, total);
     await order.save();
 

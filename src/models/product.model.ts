@@ -24,6 +24,7 @@ export interface ProductVariant {
   name: string;
   price: number;
   stockCount: number;
+  incomingStockCount?: number;
   /** Own Cloudinary URL — shown in the gallery's main viewer when this variant is selected. */
   image: string;
 }
@@ -79,6 +80,7 @@ const variantSchema = new Schema<ProductVariant>(
     name: { type: String, required: true },
     price: { type: Number, required: true, min: 0 },
     stockCount: { type: Number, default: 0, min: 0 },
+    incomingStockCount: { type: Number, default: 0, min: 0 },
     image: { type: String, default: "" },
   },
   { _id: false },
